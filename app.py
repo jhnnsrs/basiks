@@ -59,6 +59,7 @@ from mikro.api.schema import (
     ScenePolicyInput,
     SliceInput,
     TableDataset,
+    TableDatasetDerivedFromInput,
     ValueRelation,
 )
 from mikro.arkitekt.specs import (
@@ -72,6 +73,7 @@ from mikro.arkitekt.specs import (
 )
 
 from logos import declare_logos, logo_of
+from mikro.scalars import DerivationKey
 
 
 __version__ = "2.1.13"
@@ -153,13 +155,17 @@ def _channel_axis(axes: Sequence[AxisInput | str]) -> str | None:
 def _upload(
     mikro: Mikro,
     array: xr.DataArray,
-    name: str,
     axes: Sequence[AxisInput | str],
+    *,
+    name: str | None = None,
+    key: str | None = None,
     derived_from: list[DerivedFromInput] | None = None,
     intensity: bool = True,
     rgb: bool = False,
 ) -> ArrayLens:
     """Upload `array` as a dataset with a pyramid, stage it, and return its whole lens.
+
+    A root takes `name`; a derivation takes `key` and `derived_from`.
 
     `intensity` decides whether a histogram anchor is computed, one per channel, and
     how the pyramid is reduced. Labels and masks get no anchor, because a histogram
@@ -176,14 +182,19 @@ def _upload(
             array, axis=_channel_axis(axes) or "c"
         )
 
-    dataset = mikro.create_array_dataset(
-        data=data,
-        scales=scales,
-        name=name,
-        axes=axes,
-        anchors=anchors,
-        derived_from=derived_from or [],
-    )
+    if key is None:
+        dataset = mikro.create_array_dataset(
+            data=data, scales=scales, name=name, axes=axes, anchors=anchors
+        )
+    else:
+        dataset = mikro.create_derived_array_dataset(
+            data=data,
+            scales=scales,
+            key=DerivationKey(key),
+            axes=axes,
+            anchors=anchors,
+            derived_from=derived_from or [],
+        )
     policy = ScenePolicyInput(kind=BootstrapLayerKind.RGB) if rgb else None
     dataset.stage(name="Default", policy=policy)
     return dataset.lens()
@@ -235,14 +246,14 @@ def _binarize_by_plane(
 
 
 def _publish_mask(
-    mikro: Mikro, image: ArrayLens, mask: xr.DataArray, dims: list[str], name: str
+    mikro: Mikro, image: ArrayLens, mask: xr.DataArray, dims: list[str], key: str
 ) -> ArrayLens:
     """Upload a mask computed on the grid of `image`, as a categorical derivation of it."""
     return _upload(
         mikro,
         mask,
-        name,
         image.carried_axes(dims),
+        key=key,
         derived_from=[image.derive_identity(value_relation=ValueRelation.CATEGORIZED)],
         intensity=False,
     )
@@ -349,8 +360,14 @@ def merge_tables(
             )
 
     merged = pd.concat(frames, ignore_index=True)
-    return mikro.create_table_dataset(
-        name=f"Merged {len(tables)} tables",
+    return mikro.create_derived_table_dataset(
+        key=DerivationKey("merged"),
+        derived_from=[
+            TableDatasetDerivedFromInput(
+                table_dataset=table.id, value_relation=ValueRelation.IDENTICAL
+            )
+            for table in tables
+        ],
         data=merged,
         columns=list(declared.values()),
     )
@@ -366,12 +383,10 @@ def _cut(
     if interval < 1:
         raise ValueError(f"interval must be at least 1, got {interval}")
     size = dict(zip(image.axis_names, image.shape))[axis]
-    title = _title(mikro, image)
     for start in range(0, size, interval):
         yield mikro.create_lens(
             lens=image.id,
             slices=[SliceInput(axis=axis, start=start, stop=min(start + interval, size))],
-            name=f"{title} {label} {start}",
         )
 
 
@@ -417,7 +432,7 @@ def crop_image(
     The server composes the annotation's box into the dataset's grid and keeps what
     the lens selects under it. The result is a lens, so no pixel is copied.
     """
-    return mikro.create_lens(lens=image.id, annotation=annotation.id, name=annotation.name)
+    return mikro.create_lens(lens=image.id, annotation=annotation.id)
 
 
 # --------------------------------------------------------------------------- #
@@ -432,7 +447,7 @@ def create_random_image(
 ) -> ArrayLens:
     """Creates an image of uniform random noise."""
     array = xr.DataArray(np.random.rand(height, width).astype(np.float32), dims=("y", "x"))
-    return _upload(mikro, array, "Random Image", ["y", "x"])
+    return _upload(mikro, array, ["y", "x"], name="Random Image")
 
 
 class DataKind(Enum):
@@ -547,8 +562,8 @@ def generate_test_image(
     return _upload(
         mikro,
         array,
-        f"Test Image {kind.name}",
         [str(d) for d in array.dims],
+        name=f"Test Image {kind.name}",
         rgb=kind in RGB_PHOTOS,
     )
 
@@ -587,8 +602,8 @@ def resize(
     return _upload(
         mikro,
         xr.DataArray(resized, dims=dims),
-        f"Resized {_title(mikro, image)}",
         image.carried_axes(dims),
+        key="resized",
         derived_from=[
             image.derive(
                 scale=scale, translation=translation, value_relation=ValueRelation.TRANSFORMED
@@ -622,7 +637,7 @@ def threshold_image(
     }[method]()
     mask = (data > threshold * reference).astype(np.uint8)
     dims = [str(d) for d in data.dims]
-    return _publish_mask(mikro, image, mask, dims, f"Binarized {_title(mikro, image)}")
+    return _publish_mask(mikro, image, mask, dims, "binarized")
 
 
 class CV2NormTypes(Enum):
@@ -660,7 +675,7 @@ def adaptive_threshold_image(
         return (thresholded > 0).astype(np.uint8)
 
     mask, dims = _binarize_by_plane(image, task, binarize)
-    return _publish_mask(mikro, image, mask, dims, f"Adaptive Binarized {_title(mikro, image)}")
+    return _publish_mask(mikro, image, mask, dims, "adaptive_binarized")
 
 
 @app.action(name="Otsu Thresholding", collections=["processing", "thresholding", "adaptive"], logo=logo_of("otsu_thresholding"))
@@ -684,7 +699,7 @@ def otsu_thresholding(
         return (thresholded > 0).astype(np.uint8)
 
     mask, dims = _binarize_by_plane(image, task, binarize)
-    return _publish_mask(mikro, image, mask, dims, f"Otsu Thresholded {_title(mikro, image)}")
+    return _publish_mask(mikro, image, mask, dims, "otsu_thresholded")
 
 
 @app.action(name="Maximum Intensity Projection", collections=["processing", "projection"], logo=logo_of("maximum_intensity_projection"))
@@ -700,8 +715,8 @@ def maximum_intensity_projection(
     return _upload(
         mikro,
         projected,
-        f"Max Projection of {_title(mikro, image)}",
         image.carried_axes(kept),
+        key="max_projection",
         derived_from=[image.derive_projection(kept, value_relation=ValueRelation.TRANSFORMED)],
     )
 
@@ -722,8 +737,8 @@ def multiscale_image(
     return _upload(
         mikro,
         data,
-        f"Pyramid of {_title(mikro, image)}",
         image.carried_axes(dims),
+        key="pyramid",
         derived_from=[image.derive_identity(value_relation=ValueRelation.IDENTICAL)],
     )
 
@@ -885,8 +900,8 @@ def mark_clusters_of_size_rectangle(
     system = image.coordinate_system
     if system is None:
         raise RuntimeError(f"Lens {image.id} was fetched without its coordinate system")
-    collection = mikro.create_annotation_collection(
-        name=f"Clusters in {_title(mikro, image)}",
+    collection = mikro.create_derived_annotation_collection(
+        key=DerivationKey("clusters"),
         axes=[AxisInput(name=a.name, type=a.type, long_name=a.long_name) for a in system.axes],
         derived_from=[
             CoordinateSystemDerivedFromInput(
