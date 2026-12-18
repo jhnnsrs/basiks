@@ -76,7 +76,7 @@ from logos import declare_logos, logo_of
 from mikro.scalars import DerivationKey
 
 
-__version__ = "2.1.13"
+__version__ = "2.1.14"
 
 app = App(
     "basiks",

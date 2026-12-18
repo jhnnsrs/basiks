@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v2.1.14 (2026-12-18)
+
+### Bug Fixes
+
+- Derived outputs carry a key, merged tables derive from their tables, lenses carry no name, on
+  arkitekt 19.9, rekuest 19.7 and mikro 16.2
+  ([`d22a4c1`](https://github.com/jhnnsrs/basiks/commit/d22a4c1bd5de024a5f8d611919ff1adce3fe6877))
+
+
 ## v2.1.13 (2026-11-25)
 
 ### Bug Fixes
